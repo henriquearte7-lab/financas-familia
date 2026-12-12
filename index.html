@@ -324,9 +324,114 @@ function criarCopia(motivo) {
   }
   return false;
 }
-function salvar() {
+function salvar(semSync) {
+  if (!semSync) agendarSync();
   try { localStorage.setItem(CHAVE, JSON.stringify(S)); armazenamentoOk = true; }
   catch (e) { armazenamentoOk = false; toast('Não foi possível salvar neste navegador. Faça um backup agora.'); }
+}
+
+
+/* ---------- sincronização online (planilha Google via Apps Script) ---------- */
+const CHAVE_SYNC = CHAVE + '.sync';
+const SYNC = { rodando: false, timer: null, estado: 'off', msg: '', pendente: false };
+function syncCfg() { try { return JSON.parse(localStorage.getItem(CHAVE_SYNC) || 'null'); } catch (e) { return null; } }
+function syncSalvarCfg(c) { try { if (c) localStorage.setItem(CHAVE_SYNC, JSON.stringify(c)); else localStorage.removeItem(CHAVE_SYNC); } catch (e) { } }
+function hashStr(t) { let h = 5381; for (let i = 0; i < t.length; i++) h = ((h << 5) + h + t.charCodeAt(i)) | 0; return (h >>> 0).toString(36) + ':' + t.length; }
+function cfgCompartilhada() { const c = S.config || {}; return { pessoas: S.pessoas, regrasNomes: S.regrasNomes, contasPorDesc: S.contasPorDesc, config: { rendaFixa: c.rendaFixa, familia: c.familia, pendenciasDados: c.pendenciasDados, configAplicada: c.configAplicada, semConfig: c.semConfig } }; }
+function registrosLocais() {
+  const r = {};
+  for (const t of S.tx) r['tx:' + t.id] = t;
+  for (const c of S.caixinhas) r['cx:' + c.id] = c;
+  for (const c of S.recorrentes) r['rec:' + c.id] = c;
+  for (const c of S.parcelamentos) r['par:' + c.id] = c;
+  for (const c of S.categorias) r['cat:' + c.nome] = c;
+  for (const c of S.contas) r['conta:' + c.nome] = c;
+  for (const c of S.regras) r['regra:' + (c.tipo || '') + ':' + c.chave] = c;
+  r['cfg:geral'] = cfgCompartilhada();
+  const out = {}; for (const k in r) out[k] = JSON.stringify(r[k]); return out;
+}
+const COLECOES = { tx: ['tx', 'id'], cx: ['caixinhas', 'id'], rec: ['recorrentes', 'id'], par: ['parcelamentos', 'id'], cat: ['categorias', 'nome'], conta: ['contas', 'nome'] };
+function aplicarRemoto(k, del, json) {
+  const pre = k.slice(0, k.indexOf(':')), id = k.slice(k.indexOf(':') + 1);
+  if (pre === 'cfg') {
+    if (del || !json) return; const c = JSON.parse(json);
+    if (c.pessoas) S.pessoas = c.pessoas; if (c.regrasNomes) S.regrasNomes = c.regrasNomes; if (c.contasPorDesc) S.contasPorDesc = c.contasPorDesc;
+    Object.assign(S.config, c.config || {}); return;
+  }
+  if (pre === 'regra') {
+    S.regras = S.regras.filter(r => 'regra:' + (r.tipo || '') + ':' + r.chave !== k);
+    if (!del && json) S.regras.push(JSON.parse(json)); return;
+  }
+  const col = COLECOES[pre]; if (!col) return;
+  const lista = S[col[0]], campo = col[1];
+  const i = lista.findIndex(x => String(x[campo]) === id);
+  if (del) { if (i >= 0) lista.splice(i, 1); return; }
+  const obj = JSON.parse(json);
+  if (i >= 0) lista[i] = obj; else lista.push(obj);
+}
+function agendarSync(ms) { if (!syncCfg()) return; clearTimeout(SYNC.timer); SYNC.timer = setTimeout(sincronizar, ms == null ? 1500 : ms); }
+async function sincronizar() {
+  const cfg = syncCfg(); if (!cfg || !cfg.url) return;
+  if (SYNC.rodando) { SYNC.pendente = true; return; }
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) { SYNC.estado = 'offline'; SYNC.msg = 'Sem internet: salvo neste aparelho'; pintarSync(); return; }
+  SYNC.rodando = true; SYNC.estado = 'sync'; pintarSync();
+  try {
+    const locais = registrosLocais(), hashes = cfg.hashes || {}, mudancas = [];
+    for (const k in locais) { const h = hashStr(locais[k]); if (hashes[k] !== h) mudancas.push({ k, json: locais[k], h }); }
+    for (const k in hashes) if (!(k in locais)) mudancas.push({ k, del: true });
+    const resp = await fetch(cfg.url, { method: 'POST', headers: { 'Content-Type': 'text/plain;charset=utf-8' }, body: JSON.stringify({ codigo: cfg.codigo, desde: cfg.rev || 0, mudancas: mudancas.map(m => ({ k: m.k, del: !!m.del, json: m.json || '' })) }), redirect: 'follow' });
+    const d = await resp.json();
+    if (!d.ok) throw new Error(d.erro === 'codigo' ? 'Código da família incorreto' : (d.erro || 'erro no servidor'));
+    const enviados = new Set(mudancas.map(m => m.k));
+    const novos = Object.assign({}, hashes);
+    for (const m of mudancas) { if (m.del) delete novos[m.k]; else novos[m.k] = m.h; }
+    let mudou = 0;
+    for (const r of d.registros || []) {
+      if (enviados.has(r.k)) continue;
+      const atual = registrosLocais()[r.k];
+      if (r.del) { if (atual !== undefined) { aplicarRemoto(r.k, true); mudou++; } delete novos[r.k]; continue; }
+      if (atual !== r.json) { aplicarRemoto(r.k, false, r.json); mudou++; }
+      novos[r.k] = hashStr(r.json);
+    }
+    const c2 = syncCfg() || cfg; c2.hashes = novos; c2.rev = d.rev; c2.ultimo = new Date().toISOString(); c2.erro = ''; syncSalvarCfg(c2);
+    if (mudou) { if (S.tx.length) S.config.novo = false; migrar(); salvar(true); if (!$('#fundoModal').classList.contains('on')) render(); }
+    SYNC.estado = 'ok'; SYNC.msg = 'Sincronizado às ' + new Date().toTimeString().slice(0, 5) + (mudou ? ` · ${mudou} atualização(ões) recebida(s)` : '');
+  } catch (e) {
+    SYNC.estado = 'erro'; SYNC.msg = /fetch|network|Failed/i.test(String(e)) ? 'Sem conexão: salvo neste aparelho, sincroniza depois' : String(e.message || e);
+    const c2 = syncCfg(); if (c2) { c2.erro = SYNC.msg; syncSalvarCfg(c2); }
+  } finally {
+    SYNC.rodando = false; pintarSync();
+    if (SYNC.pendente) { SYNC.pendente = false; agendarSync(500); }
+  }
+}
+function pintarSync() {
+  const cfg = syncCfg();
+  for (const el of [document.getElementById('syncStatus'), document.getElementById('syncStatusM')]) { if (!el) continue;
+  if (!cfg) { el.innerHTML = ''; continue; }
+  const cor = { ok: '#9DD0AC', sync: '#F3D38A', erro: '#F0A39C', offline: '#F0A39C', off: '#A9A498' }[SYNC.estado] || '#A9A498';
+  el.innerHTML = `<span style="display:inline-block;width:8px;height:8px;border-radius:50%;background:${cor};margin-right:6px"></span>${esc(SYNC.estado === 'sync' ? 'Sincronizando…' : SYNC.msg || 'Sincronização ligada')}`; }
+}
+async function conectarSync(url, codigo) {
+  url = String(url || '').trim(); codigo = String(codigo || '').trim();
+  if (!/^https:\/\/script\.google(usercontent)?\.com\//.test(url) && !/^http:\/\/(localhost|127\.0\.0\.1)/.test(url)) { toast('Endereço inválido: deve ser o link do Google Apps Script'); return false; }
+  if (!codigo) { toast('Informe o código da família'); return false; }
+  criarCopia('Antes de ligar a sincronização');
+  // aparelho sem dados próprios: não envia categorias genéricas, só recebe as da família
+  const vazio = !S.tx.length;
+  const hashes = {};
+  if (vazio) { S.categorias = []; S.contas = []; S.recorrentes = []; S.caixinhas = []; S.regras = []; S.parcelamentos = []; for (const [k, v] of Object.entries(registrosLocais())) hashes[k] = hashStr(v); }
+  syncSalvarCfg({ url, codigo, rev: 0, hashes, ultimo: null });
+  await sincronizar();
+  const cfg = syncCfg();
+  if (cfg && cfg.erro) { if (vazio) { S = estadoInicial(); migrar(); salvar(true); } syncSalvarCfg(null); toast('Não conectou: ' + cfg.erro); render(); return false; }
+  if (vazio && !S.categorias.length) { const e = estadoInicial(); S.categorias = e.categorias; S.contas = e.contas; S.caixinhas = e.caixinhas; salvar(); }
+  S.config.novo = false; salvar(true); render(); toast('Sincronização ligada'); return true;
+}
+function lerLinkSync() {
+  const h = location.hash || ''; const m = h.match(/sync=([^&]+)&c=([^&]+)/);
+  if (!m) return null;
+  history.replaceState(null, '', location.pathname + location.search);
+  return { url: decodeURIComponent(m[1]), codigo: decodeURIComponent(m[2]) };
 }
 
 /* ---------- acesso a categorias ---------- */
@@ -475,7 +580,7 @@ function renderNav() {
   const np = nPend();
   $('#lateral').innerHTML = `<div class="marca">Finanças da Família${S.config.familia ? `<small>${esc(S.config.familia)}</small>` : ''}</div>` +
     TELAS.map(([k, n]) => `<button class="nav-item ${UI.tela === k ? 'ativo' : ''}" data-acao="ir" data-t="${k}">${ic(k)}<span>${n}</span>${k === 'pendencias' && np ? `<span class="badge">${np}</span>` : ''}</button>`).join('') +
-    `<div class="rodape">Dados salvos neste navegador.<br>Último backup: ${S.config.ultimoBackup ? fmtD(S.config.ultimoBackup) : 'nunca'}</div>`;
+    `<div class="rodape"><div id="syncStatus" style="margin-bottom:8px"></div>${syncCfg() ? 'Sincronização online ligada.' : 'Dados salvos neste navegador.'}<br>Último backup: ${S.config.ultimoBackup ? fmtD(S.config.ultimoBackup) : 'nunca'}</div>`;
   const nb = [['inicio', 'Início'], ['lancamentos', 'Lançamentos'], ['contas', 'Contas'], ['caixinhas', 'Caixinhas'], ['mais', 'Mais']];
   const emMais = ['orcamento', 'relatorios', 'pendencias', 'ajustes'].includes(UI.tela);
   $('#navBaixo').innerHTML = nb.map(([k, n]) => `<button class="${UI.tela === k || (k === 'mais' && emMais) ? 'ativo' : ''}" data-acao="${k === 'mais' ? 'menuMais' : 'ir'}" data-t="${k}">${ic(k)}<span>${n}</span>${k === 'mais' && np ? `<span class="badge">${np}</span>` : ''}</button>`).join('');
@@ -484,7 +589,7 @@ function seletorMes() {
   return `<div class="seletor-mes"><button data-acao="mes" data-d="-1" aria-label="Mês anterior">‹</button><span>${nomeMes(UI.mes)}</span><button data-acao="mes" data-d="1" aria-label="Próximo mês">›</button></div>`;
 }
 function render() {
-  renderNav();
+  renderNav(); setTimeout(pintarSync, 0);
   const f = { inicio: telaInicio, lancamentos: telaLancamentos, contas: telaContas, caixinhas: telaCaixinhas, orcamento: telaOrcamento, relatorios: telaRelatorios, pendencias: telaPendencias, ajustes: telaAjustes }[UI.tela];
   $('#principal').innerHTML = f();
   $('#fab').style.display = ['ajustes'].includes(UI.tela) ? 'none' : '';
@@ -592,7 +697,7 @@ function telaInicio() {
   const mesesComDados = meses.filter(mm => S.tx.some(t => t.data.slice(0, 7) === mm));
   const avisos = [];
   const diasBk = S.config.ultimoBackup ? Math.floor((new Date(HOJE) - new Date(S.config.ultimoBackup)) / 864e5) : null;
-  if (diasBk == null || diasBk > 7) avisos.push(`<div class="aviso am">⚠ ${diasBk == null ? 'Vocês ainda não fizeram nenhum backup.' : `Último backup há ${diasBk} dias.`} Os dados ficam só neste navegador.<button class="btn peq" data-acao="backup">Fazer backup</button></div>`);
+  if (!syncCfg() && (diasBk == null || diasBk > 7)) avisos.push(`<div class="aviso am">⚠ ${diasBk == null ? 'Vocês ainda não fizeram nenhum backup.' : `Último backup há ${diasBk} dias.`} Os dados ficam só neste navegador.<button class="btn peq" data-acao="backup">Fazer backup</button></div>`);
   if (!armazenamentoOk) avisos.push('<div class="aviso ver">Este navegador não está permitindo salvar. Faça um backup para não perder o que lançou.</div>');
   if (S.tx.length && !(S.regrasNomes || []).length && !S.config.configAplicada && !S.config.semConfig) avisos.push('<div class="aviso az">Para o app reconhecer sozinho os nomes dos extratos de vocês nas próximas importações, restaurem também o arquivo de configuração (financas-familia-configuracao.json).<button class="btn peq" data-acao="restaurar">Escolher arquivo</button></div>');
   const falt = recorrentesFaltando(m);
@@ -607,9 +712,10 @@ function telaInicio() {
   if (S.config.novo && !S.tx.length) return `<div class="topo"><h1>Bem-vindos</h1></div>
   <div class="cartao" style="max-width:640px"><h2 style="margin-bottom:8px">Primeira vez neste aparelho?</h2>
   <p>Se vocês já usam o app em outro lugar, tragam os dados com o arquivo de backup (.json). Os dados ficam guardados só neste navegador e nunca são enviados para a internet.</p>
-  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button class="btn prim" data-acao="restaurar">Restaurar um backup</button><button class="btn" data-acao="comecarZero">Começar do zero</button></div></div>`;
+  <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:12px"><button class="btn prim" data-acao="formSync">Conectar à sincronização da família</button><button class="btn" data-acao="restaurar">Restaurar um backup</button><button class="btn" data-acao="comecarZero">Começar do zero</button></div></div>`;
   return `
   <div class="topo"><h1>Início</h1>${seletorMes()}</div>
+  ${syncCfg() ? `<div class="mini" style="margin:-8px 0 10px" id="syncStatusM"></div>` : ''}
   ${avisos.join('')}
   <div class="grade g-inicio">
     <div class="cartao kpi destaque" style="grid-row:span 2">
@@ -876,6 +982,9 @@ function telaAjustes() {
     <div class="cartao"><h2>Planilha e importação</h2><p class="mini">Exportar gera um CSV que abre no Excel e no Google Sheets. Importar aceita o CSV da conta do Nubank (Data, Valor, Identificador, Descrição), o CSV da fatura do Nubank (date, title, amount) e o modelo do próprio app. Lançamentos repetidos são ignorados.</p>
     <div style="display:flex;gap:8px;flex-wrap:wrap"><button class="btn" data-acao="exportarCSV">Exportar tudo (CSV)</button><button class="btn" data-acao="importar">Importar CSV</button><button class="btn" data-acao="modeloCSV">Baixar modelo</button></div></div>
   </div>
+  <div class="cartao secao"><div class="secao-tit"><h2>Sincronização online</h2>${syncCfg() ? '<button class="btn peq" data-acao="syncAgora">Sincronizar agora</button>' : ''}</div>
+  ${syncCfg() ? `<p class="mini">Ligada. Tudo o que é lançado aqui vai para a planilha da família no Google em poucos segundos, e o que os outros aparelhos lançam aparece aqui sozinho. Sem internet, o app continua funcionando e sincroniza depois.</p><p id="syncStatusA" class="mini"><b>${esc(SYNC.msg || (syncCfg().ultimo ? 'Última sincronização: ' + new Date(syncCfg().ultimo).toLocaleString('pt-BR') : 'Ainda não sincronizou'))}</b></p><button class="btn peq perigo" data-acao="desligarSync">Desligar neste aparelho</button>`
+    : `<p class="mini">Desligada: os dados ficam só neste aparelho. Ligue para que os lançamentos apareçam em todos os aparelhos da família, sem backup.</p><button class="btn prim" data-acao="formSync">Ligar sincronização</button>`}</div>
   <div class="cartao secao"><div class="secao-tit"><h2>Cópias de segurança automáticas</h2><button class="btn peq" data-acao="copiaAgora">Guardar cópia agora</button></div><p class="mini">O app guarda sozinho uma cópia por dia, outra antes de cada atualização e antes de restaurar ou apagar. Ficam as ${MAX_COPIAS} mais recentes, neste navegador. Elas protegem contra erro e atualização, mas não contra limpar o navegador ou perder o aparelho: para isso existe o backup em arquivo.</p>
   ${copias().length ? `<table class="tab">${copias().map(c => `<tr><td>${fmtD(c.data)} ${c.hora}<div class="mini">${esc(c.motivo)}</div></td><td class="n">${c.nTx} lançamentos</td><td class="n"><button class="btn peq" data-acao="restaurarCopia" data-id="${c.id}">Voltar a esta</button></td></tr>`).join('')}</table>` : '<div class="vazio">Nenhuma cópia ainda.</div>'}
   <p class="mini" style="margin-bottom:0">Versão do app: ${APP_VERSAO}</p></div>
@@ -1197,7 +1306,7 @@ function restaurar(txt) {
     IMPORT = { config: d }; return;
   }
   if (!d || !Array.isArray(d.tx) || !Array.isArray(d.categorias) || !Array.isArray(d.caixinhas)) { toast('Arquivo inválido: não é um backup do app.'); return; }
-  modalSimples('Restaurar backup', `<p>O backup tem <b>${d.tx.length}</b> lançamentos e <b>${d.caixinhas.length}</b> caixinhas${d.config && d.config.ultimoBackup ? `, feito em ${fmtD(d.config.ultimoBackup)}` : ''}. Os dados atuais deste navegador serão substituídos.</p>`, `<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn prim" data-acao="confirmarRestaurar">Substituir e restaurar</button>`);
+  modalSimples('Restaurar backup', `<p>O backup tem <b>${d.tx.length}</b> lançamentos e <b>${d.caixinhas.length}</b> caixinhas${d.config && d.config.ultimoBackup ? `, feito em ${fmtD(d.config.ultimoBackup)}` : ''}. Os dados atuais deste navegador serão substituídos${syncCfg() ? ', <b>e, com a sincronização ligada, também nos outros aparelhos</b>' : ''}.</p>`, `<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn prim" data-acao="confirmarRestaurar">Substituir e restaurar</button>`);
   IMPORT = { restaurar: d };
 }
 
@@ -1280,6 +1389,11 @@ const ACOES = {
   comecarZero: () => { S.config.novo = false; salvar(); render(); toast('Comecem lançando pelo botão + ou importando um CSV do banco'); },
   restaurarCopia: d => { const c = copias().find(x => x.id === d.id); if (!c) return; modalSimples('Voltar a esta cópia?', `<p>Cópia de ${fmtD(c.data)} às ${c.hora} · ${c.nTx} lançamentos · ${esc(c.motivo)}.</p><p class="mini">Antes de voltar, o estado atual também é guardado como cópia.</p>`, `<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn prim" data-acao="confirmaCopia" data-id="${c.id}">Voltar a esta cópia</button>`); },
   confirmaCopia: d => { const c = copias().find(x => x.id === d.id); if (!c) return; criarCopia('Antes de voltar a uma cópia'); S = JSON.parse(c.estado); migrar(); salvar(); fecharModal(); render(); toast('Dados de ' + fmtD(c.data) + ' recuperados'); },
+  formSync: () => modalSimples('Conectar à sincronização', `<p class="mini">Use o link da família (ele já preenche tudo sozinho) ou cole os dados abaixo.</p><label class="campo"><span>Endereço do servidor (Google Apps Script)</span><input id="sUrl" type="text" placeholder="https://script.google.com/macros/s/…/exec"></label><label class="campo"><span>Código da família</span><input id="sCod" type="text" autocomplete="off"></label><p class="mini">${S.tx.length ? 'Os lançamentos deste aparelho serão juntados aos da família.' : 'Este aparelho vai receber os dados da família.'}</p>`, `<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn prim" data-acao="conectarSync">Conectar</button>`),
+  conectarSync: async () => { const u = $('#sUrl').value, c = $('#sCod').value; fecharModal(); toast('Conectando…'); await conectarSync(u, c); },
+  syncAgora: () => { toast('Sincronizando…'); sincronizar().then(() => { render(); toast(SYNC.msg || 'Pronto'); }); },
+  desligarSync: () => modalSimples('Desligar a sincronização neste aparelho?', '<p>Os dados continuam neste aparelho, mas deixam de ir e vir da planilha. Os outros aparelhos não são afetados.</p>', '<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn perigo" data-acao="confirmaDesligarSync">Desligar</button>'),
+  confirmaDesligarSync: () => { syncSalvarCfg(null); SYNC.estado = 'off'; SYNC.msg = ''; fecharModal(); render(); toast('Sincronização desligada neste aparelho'); },
   copiaAgora: () => { toast(criarCopia('Cópia manual') ? 'Cópia de segurança guardada' : 'Sem espaço para a cópia: baixe um backup'); render(); },
   exportarCSV: d => exportarCSV(!!d.rel),
   modeloCSV: () => modeloCSV(),
@@ -1310,7 +1424,7 @@ const ACOES = {
     salvar(); fecharModal(); render(); toast('Conta salva');
   },
   excluirRegra: d => { S.regras.splice(+d.i, 1); salvar(); render(); },
-  resetar: () => modalSimples('Apagar tudo e começar do zero?', '<p>Todos os lançamentos, caixinhas e ajustes deste navegador serão apagados. Antes, o app guarda uma cópia de segurança, e vocês podem voltar a ela em Cópias de segurança.</p>', '<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn perigo" data-acao="confirmaResetar">Apagar e recomeçar</button>'),
+  resetar: () => modalSimples('Apagar tudo e começar do zero?', (syncCfg() ? '<p><b>A sincronização está ligada: isso apaga também em todos os aparelhos da família.</b></p>' : '') + '<p>Todos os lançamentos, caixinhas e ajustes deste navegador serão apagados. Antes, o app guarda uma cópia de segurança, e vocês podem voltar a ela em Cópias de segurança.</p>', '<button class="btn" data-acao="fecharModal">Cancelar</button><button class="btn perigo" data-acao="confirmaResetar">Apagar e recomeçar</button>'),
   confirmaResetar: () => { criarCopia('Antes de apagar tudo'); const bk = S.config.ultimoBackup; S = estadoInicial(); S.config.ultimoBackup = bk; migrar(); salvar(); fecharModal(); render(); toast('Tudo apagado. A cópia anterior está em Cópias de segurança.'); },
 };
 document.addEventListener('click', e => {
@@ -1349,6 +1463,14 @@ $('#fab').addEventListener('click', () => abrirForm());
 /* ---------- início ---------- */
 carregar();
 render();
+(async () => {
+  const link = lerLinkSync();
+  if (link && (!syncCfg() || syncCfg().url !== link.url)) { toast('Conectando à sincronização da família…'); await conectarSync(link.url, link.codigo); }
+  else if (syncCfg()) sincronizar();
+})();
+setInterval(() => { if (document.visibilityState === 'visible') sincronizar(); }, 30000);
+document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') sincronizar(); });
+window.addEventListener('online', () => sincronizar());
 
 </script>
 </body>
